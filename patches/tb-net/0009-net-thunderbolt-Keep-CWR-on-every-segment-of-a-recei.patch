@@ -1,0 +1,51 @@
+From e61538b49a96091b72d4e0adefdb5f15d1362f24 Mon Sep 17 00:00:00 2001
+From: aquarat <3090997+aquarat@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:19:44 +0000
+Subject: [PATCH] net: thunderbolt: Keep CWR on every segment of a received TSO
+ packet
+
+tbnet_rx_gso() marks a received TSO packet whose TCP header has CWR set
+as SKB_GSO_TCP_ECN. With that type tcp_gso_segment() clears CWR on every
+segment but the first, which is right for RFC 3168 ECN, where CWR is
+sent once after a window reduction. With accurate ECN (RFC 9768) CWR is
+one bit of the ACE counter and is the same on every segment, so a
+forwarded packet then leaves with a wrong counter value on all segments
+but the first.
+
+ThunderboltIP does not tell the receiver which of the two the peer
+meant. Keeping CWR on a segment that did not have it costs an RFC 3168
+receiver an immediate ACK; clearing it gives an AccECN receiver a wrong
+count of CE marks. So keep it, with SKB_GSO_TCP_ACCECN, the type
+tcp_gro_complete() uses since commit 4e4f7cefb130 ("gro: prevent ACE
+field corruption & better AccECN handling").
+
+Found by the reporter with a KUnit test on constructed packets, not on a
+real link.
+
+Fixes: 9767c2a39959 ("net: thunderbolt: Make oversized TSO packets forwardable")
+Reported-by: Jason Yusufov <230514768+BL3IP@users.noreply.github.com>
+Link: https://github.com/aquarat/apple-silicon-thunderbolt-linux/issues/3
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: aquarat <3090997+aquarat@users.noreply.github.com>
+---
+ drivers/net/thunderbolt/main.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/thunderbolt/main.c b/drivers/net/thunderbolt/main.c
+index e509bac5d..05e03d97d 100644
+--- a/drivers/net/thunderbolt/main.c
++++ b/drivers/net/thunderbolt/main.c
+@@ -925,8 +925,9 @@ static void tbnet_rx_gso(struct tbnet *net, struct sk_buff *skb)
+ 	shinfo->gso_size = mss;
+ 	shinfo->gso_segs = DIV_ROUND_UP(skb->len - hdrlen, mss);
+ 	shinfo->gso_type = gso_type | SKB_GSO_DODGY;
++	/* As in tcp_gro_complete(): with AccECN, CWR is part of a counter */
+ 	if (th->cwr)
+-		shinfo->gso_type |= SKB_GSO_TCP_ECN;
++		shinfo->gso_type |= SKB_GSO_TCP_ACCECN;
+ }
+ 
+ static int tbnet_poll(struct napi_struct *napi, int budget)
+-- 
+2.55.0
+

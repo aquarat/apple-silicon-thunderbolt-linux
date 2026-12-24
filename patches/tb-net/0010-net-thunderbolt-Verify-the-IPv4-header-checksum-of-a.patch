@@ -1,0 +1,50 @@
+From 518a4edb1d7833383ad1f911478bf642a2ed6273 Mon Sep 17 00:00:00 2001
+From: aquarat <3090997+aquarat@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:20:14 +0000
+Subject: [PATCH] net: thunderbolt: Verify the IPv4 header checksum of a
+ received TSO packet
+
+tbnet_rx_gso() verifies the TCP checksum of a received TSO packet before
+it marks the packet for segmentation, because the segments get new
+checksums. The same holds for the IPv4 header: inet_gso_segment() writes
+a new header checksum into every segment. A routed packet has passed
+ip_rcv_core(), which checks the header, but a bridged one has not, so a
+packet whose header was damaged (TTL, TOS, ID, addresses) leaves the
+bridge in segments with valid header checksums.
+
+Check the header with ip_fast_csum() next to the TCP check, as
+inet_gro_receive() does for the packets it merges. A packet that fails
+is left as it is, not a GSO packet: the IP stack drops it, and a bridge
+drops it as larger than the egress MTU or passes it on with its bad
+checksum intact.
+
+Found by the reporter with a KUnit test on constructed packets, not on a
+real link.
+
+Fixes: 9767c2a39959 ("net: thunderbolt: Make oversized TSO packets forwardable")
+Reported-by: Jason Yusufov <230514768+BL3IP@users.noreply.github.com>
+Link: https://github.com/aquarat/apple-silicon-thunderbolt-linux/issues/3
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: aquarat <3090997+aquarat@users.noreply.github.com>
+---
+ drivers/net/thunderbolt/main.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/thunderbolt/main.c b/drivers/net/thunderbolt/main.c
+index 05e03d97d..8eaac1d00 100644
+--- a/drivers/net/thunderbolt/main.c
++++ b/drivers/net/thunderbolt/main.c
+@@ -902,7 +902,9 @@ static void tbnet_rx_gso(struct tbnet *net, struct sk_buff *skb)
+ 	if (gso_type == SKB_GSO_TCPV4) {
+ 		const struct iphdr *iph = (const struct iphdr *)skb->data;
+ 
+-		if (csum_tcpudp_magic(iph->saddr, iph->daddr, len,
++		/* Segmentation writes new IP checksums and would hide an error */
++		if (ip_fast_csum(iph, iph->ihl) ||
++		    csum_tcpudp_magic(iph->saddr, iph->daddr, len,
+ 				      IPPROTO_TCP, csum))
+ 			return;
+ 		th->check = ~tcp_v4_check(len, iph->saddr, iph->daddr, 0);
+-- 
+2.55.0
+

@@ -53,7 +53,7 @@ less than half the CPU; measurements and patches in
 | `arch/arm64/boot/dts/apple/t600x-j375-apciec.dtsi`, `t600x-j314-j316-apciec.dtsi` | board parts (Mac Studio ports 0-3, 14"/16" MacBook Pro ports 0-2), included from the T600x board `.dts` files |
 | `arch/arm64/boot/dts/apple/t8103-apciec.dtsi`, `t8103-j274-apciec.dtsi` | the same for the T8103 (M1): SoC nodes for USB4 ports 0-1 and the M1 Mac mini board part (see "M1 (T8103)" below) |
 | `patches/` | the same as a 6-patch series on asahi-wip 7.2.11 (`git am`-able) |
-| `patches/tb-net/` | separate 8-patch series for Thunderbolt networking (thunderbolt-net) on the Apple NHI, see below |
+| `patches/tb-net/` | separate 10-patch series for Thunderbolt networking (thunderbolt-net) on the Apple NHI, see below |
 | `udev/60-apciec-nvme-apst.rules` | NVMe APST policy for drives behind APCIEC |
 | `udev/61-thunderbolt-net-threaded.rules` | threaded NAPI and GRO off for thunderbolt-net interfaces (see Thunderbolt networking) |
 | `scripts/make-patches.sh` | regenerates `patches/` from this tree on a kernel git checkout |
@@ -289,6 +289,22 @@ asahi-wip 7.2.11 (independent of the APCIEC series):
    hop and TCP crawls at under 1 MB/s. The sender now keeps TSO only for
    full-sized segments and segments everything else in software. Needed on
    every sender; not Apple-specific.
+9. `net: thunderbolt: Keep CWR on every segment of a received TSO packet`:
+   patch 7 marked a packet with CWR set as RFC 3168 ECN, for which
+   segmentation clears CWR on every segment but the first. With accurate
+   ECN (RFC 9768) CWR is one bit of a counter, and the forwarded segments
+   then carry a wrong value. The receiver cannot tell the two apart, so it
+   now keeps CWR on every segment, with the type GRO uses. Not
+   Apple-specific.
+10. `net: thunderbolt: Verify the IPv4 header checksum of a received TSO
+    packet`: patch 7 verified the TCP checksum but not the IPv4 header's.
+    Segmentation writes new header checksums, so a bridged packet with a
+    damaged header left with valid ones (a routed packet is checked by the
+    IP stack first). Not Apple-specific.
+
+Patches 9 and 10 fix two faults in patch 7 reported in
+[issue #3](https://github.com/aquarat/apple-silicon-thunderbolt-linux/issues/3),
+where both were reproduced with a KUnit test on constructed packets.
 
 Measured with a USB4 cable between two ports of one Mac Studio (M1 Max, one end
 in a network namespace, 20 Gb/s x2, MTU 65522, iperf3):
@@ -318,6 +334,13 @@ transfers intact. Threaded NAPI (`echo 1 > /sys/class/net/<if>/threaded`) matter
 because the interrupt controller cannot be pinned and delivers most ring
 interrupts to the efficiency cores. GRO reorders segments on this path, which
 causes spurious retransmits; at a 64 KiB MTU it has nothing to merge anyway.
+A likely reason, pointed out in issue #3 and found by the
+riverscn/thunderbolt-net-dkms project: the driver adds the 12-byte
+ThunderboltIP frame header to `hard_header_len`, and GRO compares that many
+bytes of each packet's link-layer header when it matches flows, so it also
+compares the start of the IP header (length and ID), which differs from
+packet to packet. Their fix sets `needed_headroom` instead; it has not been
+tried here.
 The RX ring size is a compile-time constant (`TBNET_RING_SIZE`, 256 upstream).
 Without patch 5 the limit was per-frame page clearing and DMA mapping (one
 receive thread at ~96 % of a core). `udev/61-thunderbolt-net-threaded.rules`
@@ -346,7 +369,8 @@ an M1 Max MacBook Pro (whose host routers carry the same placeholder UIDs)
 got distinct XDomain UUIDs and MAC addresses and a bonded 20 Gb/s x2 link:
 21.4 / 19.9 Gb/s single stream at MTU 1500 with GRO off, 14.7 + 14.2 Gb/s
 bidirectional, no lost frames, 4 x 1 GiB SHA-256 checked transfers each way
-intact. Not yet tested against Intel/AMD hosts or macOS.
+intact. Not tested here against Intel/AMD hosts or macOS; issue #3 reports
+patches 7 and 8 against an x86 laptop (below).
 Patch 7 was tested Mac-to-Mac with the receiving Mac bridging the cable
 to its Ethernet port and to a veth (MTU 1500), sender TSO on: forwarded
 throughput went from 0.01 Gb/s (hundreds of retransmits) to 19.1-19.5 Gb/s
@@ -355,6 +379,43 @@ workaround), a client behind the Ethernet uplink from 1.3 Mbit/s to its
 Wi-Fi rate, and local delivery stayed at 20.4-20.5 Gb/s. SHA-256 checked
 1 GiB transfers, forwarded and local, were intact. It works with GRO on or
 off on the receiver.
+
+Limits of patches 7 and 8 (ThunderboltIP has no field for a TSO packet's
+segment size, so both ends work from the MTU):
+
+- Both ends of the cable must use the same MTU. The receiver treats only a
+  packet larger than its own MTU as a TSO packet, and the sender keeps TSO
+  only for the segment size the receiver will assume. With different MTUs
+  (1500 on the sender, 65520 on the receiver) a TSO packet arrives as an
+  ordinary packet that fits the receiver's MTU, and it still cannot be
+  forwarded to a smaller one. This follows from the code; it was not run.
+- At a cable MTU near 64 KiB patch 7 does nothing by itself, because no
+  packet is larger than the MTU. A receiver that forwards to a smaller MTU
+  then depends on patch 8 on the sender: once path MTU discovery has
+  lowered the sender's segment size, the sender segments in software.
+- Patch 8 costs throughput wherever the segment size is smaller than the
+  cable's MTU allows, also when nothing is forwarded: each such packet is
+  segmented in software and sent as separate frames. Issue #3 measured a
+  direct link at MTU 65520 with a segment size of 1448 at 26.7 Gbit/s
+  without patch 8 and 7.3 Gbit/s with it. With MTU 1500 on both ends the
+  usual segment size is the full one and nothing changes.
+- A sender without patch 8 (an older kernel, another OS) whose segment
+  size was lowered by a smaller hop further on still has its TSO packets
+  cut at the receiver's MTU, and stays slow.
+
+Results from other hardware, reported in issue #3 (not measured here): an
+M5 Max MacBook Pro on a 7.4-based kernel with patch 7 or patch 8, cabled
+to an x86 laptop on an unpatched 7.3.9, single TCP stream. With patch 7 on
+the Mac, cable MTU 1500, the laptop sending and the Mac forwarding to an
+MTU 1500 interface: 3.5 Mbit/s to 38.7 Gbit/s routed over IPv4, 70 Mbit/s
+to 37.9 Gbit/s over IPv6, 4.9 Mbit/s to 41.6 Gbit/s bridged; local receive
+unchanged. With patch 8 on the Mac, cable MTU 65520, the Mac sending and
+the laptop routing to MTU 1500: 41 Mbit/s to 8.8 Gbit/s over IPv4,
+35 Mbit/s to 12.2 Gbit/s over IPv6.
+
+Patches 9 and 10 are build-tested on asahi-wip 7.2.11 and, as a module,
+against a 7.3.8 kernel that carries patches 1-8. They have not run on
+hardware yet.
 
 Since then the whole series runs in a small star network: an M1 Max Mac
 Studio bridges its 10 GbE port and all four of its Thunderbolt ports, and
@@ -470,6 +531,8 @@ read that policy before you read the code here.
 - The port programming follows `pcie-apple.c` (Alyssa Rosenzweig, Marc
   Zyngier and others); see the driver's header.
 - m1n1 (Asahi Linux) provides the per-device tunables at boot.
+- Jason Yusufov (BL3IP) tested tb-net patches 7 and 8 on an M5 Max against
+  an x86 host and found the two faults that patches 9 and 10 fix (issue #3).
 
 ## Licence
 
